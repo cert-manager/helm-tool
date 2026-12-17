@@ -232,3 +232,43 @@ func TestLoad_UTF16(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a"}, propertyPaths(doc))
 }
+
+// A file with no keys must load as an empty document, not as a property
+// with an empty name left behind by the sentinel.
+func TestLoad_NoKeys(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   string
+		want []string
+	}{
+		"empty file":                {"", nil},
+		"only commented properties": {"# +docs:property\n# z: 1\n", []string{"z"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := Load(writeTemp(t, tc.in), false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, propertyPaths(doc))
+		})
+	}
+}
+
+// After a document end marker the sentinel lands in a second document that
+// the decoder never reads, so Load must fall back to decoding the original
+// bytes rather than drop the comments that follow the marker.
+func TestLoad_DocumentEndMarker(t *testing.T) {
+	for _, marker := range []string{"...", "---"} {
+		t.Run(marker, func(t *testing.T) {
+			doc, err := Load(writeTemp(t, "a: 1\n"+marker+"\n# +docs:property\n# z: 1\n"), false)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"a", "z"}, propertyPaths(doc))
+		})
+	}
+}
+
+// Parse errors must report line numbers from the original file, not count
+// the sentinel line.
+func TestLoad_ParseErrorLineNumber(t *testing.T) {
+	_, err := Load(writeTemp(t, "a: \"unterminated\n"), false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "line 2")
+	assert.NotContains(t, err.Error(), "line 3")
+}
