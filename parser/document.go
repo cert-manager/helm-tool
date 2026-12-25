@@ -17,6 +17,7 @@ limitations under the License.
 package parser
 
 import (
+	"bytes"
 	"log"
 	"os"
 	"strings"
@@ -93,14 +94,23 @@ type Node struct {
 }
 
 func Load(filename string, includeHidden bool) (*Document, error) {
-	file, err := os.Open(filename)
+	data, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, err
 	}
 
-	var root yaml.Node
-	if err := yaml.NewDecoder(file).Decode(&root); err != nil {
-		return nil, err
+	// Comments at the end of the file are attached to the document node by
+	// the YAML decoder, which loses the mapping they were indented under. A
+	// trailing top-level key makes the decoder attach them to the key they
+	// follow instead. Add one, decode, then remove it again. If that fails,
+	// decode the original bytes so errors and documents the sentinel cannot
+	// reach are reported as they were.
+	// See https://github.com/cert-manager/helm-tool/issues/25
+	root, ok := decodeWithSentinel(data)
+	if !ok {
+		if err := yaml.Unmarshal(data, &root); err != nil {
+			return nil, err
+		}
 	}
 
 	document := Document{Sections: make([]Section, 1)}
@@ -166,6 +176,56 @@ func Load(filename string, includeHidden bool) (*Document, error) {
 	})
 
 	return &document, err
+}
+
+const sentinelKey = "__helm_tool_end_of_file__"
+
+// decodeWithSentinel decodes data with a sentinel key appended to the end,
+// then removes the key again. It reports false when the sentinel cannot be
+// used: UTF-16 files (which the decoder detects by their byte order mark)
+// would be corrupted by the appended UTF-8 bytes; a parse error would report
+// the wrong line number; and after a document end marker (... or ---) the
+// sentinel lands in a second document that is never decoded.
+//
+// The newline is only added when the file lacks one, so a trailing keep-chomp
+// block scalar (|+) does not gain an extra line.
+func decodeWithSentinel(data []byte) (yaml.Node, bool) {
+	var root yaml.Node
+	if bytes.HasPrefix(data, []byte("\xff\xfe")) || bytes.HasPrefix(data, []byte("\xfe\xff")) {
+		return root, false
+	}
+	padded := make([]byte, 0, len(data)+len(sentinelKey)+8)
+	padded = append(padded, data...)
+	if len(padded) > 0 && padded[len(padded)-1] != '\n' {
+		padded = append(padded, '\n')
+	}
+	padded = append(padded, sentinelKey+": null\n"...)
+	if err := yaml.Unmarshal(padded, &root); err != nil || !removeSentinel(&root) {
+		return yaml.Node{}, false
+	}
+	return root, true
+}
+
+// removeSentinel drops the sentinel key appended by decodeWithSentinel from
+// the root mapping. Comments that precede it at column 0 are moved to the
+// document foot comment so they keep being treated as top-level comments.
+// When the sentinel was the only key, the mapping is dropped too, so an
+// empty file loads as an empty document rather than an empty property.
+func removeSentinel(root *yaml.Node) bool {
+	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+		return false
+	}
+	mapping := root.Content[0]
+	n := len(mapping.Content)
+	if n < 2 || mapping.Content[n-2].Value != sentinelKey {
+		return false
+	}
+	root.FootComment = mapping.Content[n-2].HeadComment
+	mapping.Content = mapping.Content[:n-2]
+	if n == 2 {
+		root.Content = nil
+	}
+	return true
 }
 
 func parseCommentsOntoDocument(path paths.Path, document *Document, comments []Comment) {
