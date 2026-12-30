@@ -18,6 +18,7 @@ package parser
 
 import (
 	"bytes"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -99,31 +100,14 @@ func Load(filename string, includeHidden bool) (*Document, error) {
 		return nil, err
 	}
 
-	var root yaml.Node
-	if err := yaml.Unmarshal(data, &root); err != nil {
+	root, err := decode(data)
+	if err != nil {
 		return nil, err
-	}
-
-	// When comments at the end of the file are separated from the content
-	// before them by a blank line, the YAML decoder attaches them to the
-	// document node, which loses the mapping they were indented under. A
-	// trailing top-level key makes the decoder attach them to the deepest key
-	// they follow instead, so decode again with one appended. This does not
-	// help when that key already has a comment directly after its value: the
-	// decoder then attaches later comment blocks to the top-level key, and they
-	// are still documented as top-level. Files with no content go through the
-	// same path, so that their commented-out properties are documented. Other
-	// files keep the plain decode.
-	// See https://github.com/cert-manager/helm-tool/issues/25
-	if root.FootComment != "" || len(root.Content) == 0 {
-		if padded, ok := decodeWithSentinel(data); ok {
-			root = padded
-		}
 	}
 
 	document := Document{Sections: make([]Section, 1)}
 	node := Node{
-		RawNode:      &root,
+		RawNode:      root,
 		HeadComments: parseComments(root.HeadComment),
 		FootComment:  parseComments(root.FootComment),
 	}
@@ -186,96 +170,102 @@ func Load(filename string, includeHidden bool) (*Document, error) {
 	return &document, err
 }
 
-const sentinelKey = "__helm_tool_end_of_file__"
-
-// decodeWithSentinel decodes data with a sentinel key appended to the end,
-// then removes the key again. It reports false when the sentinel cannot be
-// used, and the caller keeps the plain decode: UTF-16 files (which the
-// decoder detects by their byte order mark) would be corrupted by the
-// appended UTF-8 bytes; and when the root mapping is indented, or the file
-// ends with a document end marker (... or ---), the sentinel falls outside the
-// decoded document, so removeSentinel does not find it. The UTF-16 check is
-// defensive: the corrupted bytes would also fail to parse or hide the
-// sentinel, so the result would be the same without it.
+// decode decodes the first YAML document in data. A file with no content
+// decodes to a document node with no children.
 //
-// The newline is only added when the file lacks one, so a trailing keep-chomp
-// block scalar (|+) does not gain an extra line.
-func decodeWithSentinel(data []byte) (yaml.Node, bool) {
-	var root yaml.Node
-	if bytes.HasPrefix(data, []byte("\xff\xfe")) || bytes.HasPrefix(data, []byte("\xfe\xff")) {
-		return root, false
+// The YAML decoder ignores indentation when it attaches the comments at the
+// end of a file to nodes, so those comments are left out of the decoded bytes
+// and attached by attachTrailingComments instead.
+// See https://github.com/cert-manager/helm-tool/issues/25
+func decode(data []byte) (*yaml.Node, error) {
+	root := &yaml.Node{Kind: yaml.DocumentNode}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(root); err != nil && err != io.EOF {
+		return nil, err
 	}
-	padded := make([]byte, 0, len(data)+len(sentinelKey)+8)
-	padded = append(padded, data...)
-	if len(padded) > 0 && padded[len(padded)-1] != '\n' {
-		padded = append(padded, '\n')
-	}
-	padded = append(padded, sentinelKey+": null\n"...)
-	if err := yaml.Unmarshal(padded, &root); err != nil || !removeSentinel(&root) {
-		return yaml.Node{}, false
-	}
-	if len(root.Content) > 0 {
-		hoistTrailingSequenceComment(root.Content[0])
-	}
-	return root, true
-}
 
-// hoistTrailingSequenceComment handles comments at the end of the file that
-// follow a block sequence. With the sentinel in place, the decoder attaches
-// them to the last item of the sequence, where walk does not read them as
-// comments on that item. Move them to the key that owns the sequence, which
-// is where they end up when the last value is a scalar.
-func hoistTrailingSequenceComment(node *yaml.Node) {
-	var key *yaml.Node
-	for {
-		switch node.Kind {
-		case yaml.MappingNode:
-			n := len(node.Content)
-			if n < 2 {
-				return
-			}
-			key, node = node.Content[n-2], node.Content[n-1]
-		case yaml.SequenceNode:
-			if len(node.Content) == 0 {
-				return
-			}
-			node = node.Content[len(node.Content)-1]
-			if key != nil && node.FootComment != "" {
-				// The item's comment comes before any already on the key.
-				if key.FootComment != "" {
-					key.FootComment = node.FootComment + "\n\n" + key.FootComment
-				} else {
-					key.FootComment = node.FootComment
-				}
-				node.FootComment = ""
-				return
-			}
-		default:
-			return
+	// With more than one document, the comments at the end of the file do not
+	// belong to the first one.
+	if err := decoder.Decode(&yaml.Node{}); err != io.EOF {
+		return root, nil
+	}
+
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	start := len(lines)
+	for start > 0 && (isBlank(lines[start-1]) || isComment(lines[start-1])) {
+		start--
+	}
+
+	// Lines at the end of a multi-line string can look like comments. Leaving
+	// those out changes the string or fails to decode, so skip past them.
+	for ; start < len(lines); start++ {
+		if !isComment(lines[start]) {
+			continue
+		}
+		trimmed := &yaml.Node{Kind: yaml.DocumentNode}
+		err := yaml.Unmarshal(bytes.Join(lines[:start], nil), trimmed)
+		if err == nil && lastNode(trimmed).Value == lastNode(root).Value {
+			attachTrailingComments(trimmed, lines[start:])
+			return trimmed, nil
 		}
 	}
+
+	return root, nil
 }
 
-// removeSentinel drops the sentinel key appended by decodeWithSentinel from
-// the root mapping. Comments that precede it at column 0 are moved to the
-// document foot comment so they keep being treated as top-level comments.
-// When the sentinel was the only key, the mapping is dropped too, so an
-// empty file loads as an empty document rather than an empty property.
-func removeSentinel(root *yaml.Node) bool {
-	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-		return false
+// attachTrailingComments attaches each comment line to the last key of the
+// deepest mapping whose keys start at or to the left of the comment. Comments
+// to the left of every mapping are attached to the document. A blank line or a
+// decrease in indentation starts a new comment block.
+func attachTrailingComments(root *yaml.Node, lines [][]byte) {
+	owners := []*yaml.Node{root}
+	for node := root; len(node.Content) > 0 && node.Style&yaml.FlowStyle == 0; {
+		if node.Kind == yaml.MappingNode {
+			owners = append(owners, node.Content[len(node.Content)-2])
+		}
+		node = node.Content[len(node.Content)-1]
 	}
-	mapping := root.Content[0]
-	n := len(mapping.Content)
-	if n < 2 || mapping.Content[n-2].Value != sentinelKey {
-		return false
+
+	previousColumn := 0
+	for _, line := range lines {
+		if isBlank(line) {
+			previousColumn = 0
+			continue
+		}
+
+		column := bytes.IndexByte(line, '#') + 1
+		owner := root
+		for _, key := range owners[1:] {
+			if key.Column <= column {
+				owner = key
+			}
+		}
+
+		if owner.FootComment != "" {
+			owner.FootComment += "\n"
+			if previousColumn == 0 || column < previousColumn {
+				owner.FootComment += "\n"
+			}
+		}
+		owner.FootComment += string(bytes.TrimSpace(line))
+		previousColumn = column
 	}
-	root.FootComment = mapping.Content[n-2].HeadComment
-	mapping.Content = mapping.Content[:n-2]
-	if n == 2 {
-		root.Content = nil
+}
+
+func isBlank(line []byte) bool {
+	return len(bytes.TrimSpace(line)) == 0
+}
+
+func isComment(line []byte) bool {
+	return bytes.HasPrefix(bytes.TrimSpace(line), []byte("#"))
+}
+
+// lastNode returns the node that ends last in the file.
+func lastNode(node *yaml.Node) *yaml.Node {
+	for len(node.Content) > 0 {
+		node = node.Content[len(node.Content)-1]
 	}
-	return true
+	return node
 }
 
 func parseCommentsOntoDocument(path paths.Path, document *Document, comments []Comment) {

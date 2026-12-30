@@ -208,18 +208,91 @@ podDisruptionBudget:
 	assert.ElementsMatch(t, []string{"podDisruptionBudget.enabled", "globalThing"}, propertyPaths(doc))
 }
 
-// The sentinel must not change the value of a keep-chomp block scalar at the
-// end of the file. Load only uses the sentinel when the file ends in comments,
-// which end the scalar first, so this calls decodeWithSentinel directly.
-func TestDecodeWithSentinel_TrailingKeepChompScalarUnchanged(t *testing.T) {
-	for name, tc := range map[string]struct{ in, want string }{
-		"single trailing newline": {"a: |+\n  x\n", "x\n"},
-		"blank lines after":       {"a: |+\n  x\n\n\n", "x\n\n\n"},
+// Lines that look like comments at the end of a multi-line string are part of
+// the string, not commented-out properties.
+func TestLoad_TrailingStringThatLooksLikeComment(t *testing.T) {
+	const comment = "\n# +docs:property\n# z: 1\n"
+	for name, in := range map[string]string{
+		"literal":       "a: |\n  x\n  # y\n",
+		"folded":        "a: >\n  x\n\n  # y\n",
+		"double quoted": "a: \"x\n  # y\"\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			root, ok := decodeWithSentinel([]byte(tc.in))
-			require.True(t, ok)
-			assert.Equal(t, tc.want, root.Content[0].Content[1].Value)
+			doc, err := Load(writeTemp(t, in+comment), false)
+			require.NoError(t, err)
+			require.Equal(t, []string{"a", "z"}, propertyPaths(doc))
+			plain, err := Load(writeTemp(t, in), false)
+			require.NoError(t, err)
+			assert.Equal(t, plain.Sections[0].Properties[0].Default, doc.Sections[0].Properties[0].Default)
+			assert.Contains(t, doc.Sections[0].Properties[0].Default, "# y")
+		})
+	}
+}
+
+// Each trailing comment block is documented under the mapping that its
+// indentation places it in, whatever comes before it.
+func TestLoad_TrailingCommentsPlacedByColumn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   string
+		want []string
+	}{
+		"less indented than the last key": {
+			"a:\n  b:\n    c: 1\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.b.c", "a.y"},
+		},
+		"after a list of mappings": {
+			"a:\n  tolerations:\n    - key: k\n      operator: Exists\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.tolerations[0].key", "a.tolerations[0].operator", "a.y"},
+		},
+		"inside the last list item": {
+			"a:\n  - key: k\n\n    # +docs:property\n    # y: 1\n",
+			[]string{"a[0].key", "a[0].y"},
+		},
+		"after a property mapping": {
+			"a:\n  # +docs:property\n  b:\n    c: 1\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.b", "a.y"},
+		},
+		"after a hidden mapping": {
+			"a:\n  # +docs:hidden\n  b:\n    c: 1\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.y"},
+		},
+		"after an ignored mapping": {
+			"a:\n  # +docs:ignore\n  b:\n    c: 1\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.y"},
+		},
+		"block directly after the last value": {
+			"a:\n  b: 1\n  # +docs:property\n  # x: 1\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.b", "a.x", "a.y"},
+		},
+		"more indented block first": {
+			"a:\n  b: {}\n    # +docs:property=a.b.x\n    # x: 1\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.b", "a.b.x", "a.y"},
+		},
+		"decrease in indentation without a blank line": {
+			"a:\n  b: 1\n  # +docs:property\n  # x: 1\n# +docs:property\n# y: 1\n",
+			[]string{"a.b", "a.x", "y"},
+		},
+		"decrease in indentation within one mapping": {
+			"a:\n  b: {}\n    # +docs:property=a.b.x\n    # x: 1\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.b", "a.b.x", "a.y"},
+		},
+		"flow mapping as the last value": {
+			"a:\n  b: {\n c: 1}\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a.b.c", "a.y"},
+		},
+		"indented root mapping": {
+			"  a:\n    b: 1\n\n    # +docs:property\n    # y: 1\n\n# +docs:property\n# z: 1\n",
+			[]string{"a.b", "a.y", "z"},
+		},
+		"Windows line endings": {
+			"a:\r\n  b: 1\r\n\r\n  # +docs:property\r\n  # y: 1\r\n",
+			[]string{"a.b", "a.y"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := Load(writeTemp(t, tc.in), false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, propertyPaths(doc))
 		})
 	}
 }
@@ -233,7 +306,7 @@ func TestLoad_UTF16(t *testing.T) {
 }
 
 // A file with no keys must load, documenting only its commented-out
-// properties, not a property with an empty name left behind by the sentinel.
+// properties, not a property with an empty name.
 func TestLoad_NoKeys(t *testing.T) {
 	for name, tc := range map[string]struct {
 		in   string
@@ -250,9 +323,7 @@ func TestLoad_NoKeys(t *testing.T) {
 	}
 }
 
-// After a document end marker the sentinel lands in a second document that
-// the decoder never reads, so Load must fall back to decoding the original
-// bytes rather than drop the comments that follow the marker.
+// Commented-out properties after a document end marker are top-level.
 func TestLoad_DocumentEndMarker(t *testing.T) {
 	for _, marker := range []string{"...", "---"} {
 		t.Run(marker, func(t *testing.T) {
@@ -263,8 +334,16 @@ func TestLoad_DocumentEndMarker(t *testing.T) {
 	}
 }
 
-// Parse errors must report line numbers from the original file, not count
-// the sentinel line.
+// Only the first document is documented, so commented-out properties in a later
+// document are not added to it.
+func TestLoad_CommentsInLaterDocument(t *testing.T) {
+	in := "a: 1\n---\nb: 1\n\n# +docs:property\n# z: 1\n"
+	doc, err := Load(writeTemp(t, in), false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, propertyPaths(doc))
+}
+
+// Parse errors must report line numbers from the original file.
 func TestLoad_ParseErrorLineNumber(t *testing.T) {
 	_, err := Load(writeTemp(t, "a: \"unterminated\n"), false)
 	require.Error(t, err)
@@ -304,17 +383,15 @@ func TestLoad_TrailingCommentedPropertyAfterList(t *testing.T) {
 	}
 }
 
-// Comments at the end of the file with no blank line before them are not
-// attached to the document node, so the file is decoded as it always was.
-// Here that documents y under a, next to the +docs:property mapping.
-func TestLoad_TrailingCommentWithoutBlankLineUnchanged(t *testing.T) {
+// A blank line before the comments is not needed to place them.
+func TestLoad_TrailingCommentWithoutBlankLine(t *testing.T) {
 	in := "a:\n  # +docs:property\n  b:\n    c: 1\n  # +docs:property\n  # y: 1\n"
 	doc, err := Load(writeTemp(t, in), false)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a.b", "a.y"}, propertyPaths(doc))
 }
 
-// Comments moved off the last list item keep their order in the file.
+// Comments after a list keep their order in the file.
 func TestLoad_TrailingCommentsAfterListKeepOrder(t *testing.T) {
 	in := "p:\n  labels:\n    - a\n    # +docs:property\n    # m1: 1\n\n  # +docs:property\n  # m2: 1\n"
 	doc, err := Load(writeTemp(t, in), false)
