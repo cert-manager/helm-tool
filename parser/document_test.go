@@ -208,24 +208,23 @@ podDisruptionBudget:
 	assert.ElementsMatch(t, []string{"podDisruptionBudget.enabled", "globalThing"}, propertyPaths(doc))
 }
 
-// The sentinel appended by Load must not change the value of a keep-chomp
-// block scalar at the end of the file. The expected defaults are what Load
-// produced before the sentinel was introduced.
-func TestLoad_TrailingKeepChompScalarUnchanged(t *testing.T) {
+// The sentinel must not change the value of a keep-chomp block scalar at the
+// end of the file. Load only uses the sentinel when the file ends in comments,
+// which end the scalar first, so this calls decodeWithSentinel directly.
+func TestDecodeWithSentinel_TrailingKeepChompScalarUnchanged(t *testing.T) {
 	for name, tc := range map[string]struct{ in, want string }{
-		"single trailing newline": {"a: |+\n  x\n", "|\n  x"},
-		"blank lines after":       {"a: |+\n  x\n\n\n", "|+\n  x"},
+		"single trailing newline": {"a: |+\n  x\n", "x\n"},
+		"blank lines after":       {"a: |+\n  x\n\n\n", "x\n\n\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			doc, err := Load(writeTemp(t, tc.in), false)
-			require.NoError(t, err)
-			require.Len(t, doc.Sections[0].Properties, 1)
-			assert.Equal(t, tc.want, doc.Sections[0].Properties[0].Default)
+			root, ok := decodeWithSentinel([]byte(tc.in))
+			require.True(t, ok)
+			assert.Equal(t, tc.want, root.Content[0].Content[1].Value)
 		})
 	}
 }
 
-// UTF-16 files must still load; the sentinel is not appended to them.
+// UTF-16 files must still load.
 func TestLoad_UTF16(t *testing.T) {
 	in := "\xff\xfea\x00:\x00 \x001\x00\n\x00" // UTF-16LE with BOM: "a: 1\n"
 	doc, err := Load(writeTemp(t, in), false)
@@ -233,8 +232,8 @@ func TestLoad_UTF16(t *testing.T) {
 	assert.Equal(t, []string{"a"}, propertyPaths(doc))
 }
 
-// A file with no keys must load as an empty document, not as a property
-// with an empty name left behind by the sentinel.
+// A file with no keys must load, documenting only its commented-out
+// properties, not a property with an empty name left behind by the sentinel.
 func TestLoad_NoKeys(t *testing.T) {
 	for name, tc := range map[string]struct {
 		in   string
@@ -271,4 +270,54 @@ func TestLoad_ParseErrorLineNumber(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "line 2")
 	assert.NotContains(t, err.Error(), "line 3")
+}
+
+// Commented-out properties at the end of the file that follow a list must
+// still be documented, under the mapping they are indented in.
+func TestLoad_TrailingCommentedPropertyAfterList(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   string
+		want []string
+	}{
+		"compact list": {
+			"p:\n  e: false\n  labels:\n  - a\n\n  # +docs:property\n  # m: 1\n",
+			[]string{"p.e", "p.labels[0]", "p.m"},
+		},
+		"indented list": {
+			"p:\n  labels:\n    - a\n\n  # +docs:property\n  # m: 1\n",
+			[]string{"p.labels[0]", "p.m"},
+		},
+		"flow list as last item": {
+			"p:\n  a:\n    - [1, 2]\n\n  # +docs:property\n  # m: 1\n",
+			[]string{"p.a[0][0]", "p.a[0][1]", "p.m"},
+		},
+		"top-level list": {
+			"a:\n  - 1\n  - 2\n\n  # +docs:property\n  # y: 1\n",
+			[]string{"a[0]", "a[1]", "y"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := Load(writeTemp(t, tc.in), false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, propertyPaths(doc))
+		})
+	}
+}
+
+// Comments at the end of the file with no blank line before them are not
+// attached to the document node, so the file is decoded as it always was.
+// Here that documents y under a, next to the +docs:property mapping.
+func TestLoad_TrailingCommentWithoutBlankLineUnchanged(t *testing.T) {
+	in := "a:\n  # +docs:property\n  b:\n    c: 1\n  # +docs:property\n  # y: 1\n"
+	doc, err := Load(writeTemp(t, in), false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a.b", "a.y"}, propertyPaths(doc))
+}
+
+// Comments moved off the last list item keep their order in the file.
+func TestLoad_TrailingCommentsAfterListKeepOrder(t *testing.T) {
+	in := "p:\n  labels:\n    - a\n    # +docs:property\n    # m1: 1\n\n  # +docs:property\n  # m2: 1\n"
+	doc, err := Load(writeTemp(t, in), false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"p.labels[0]", "p.m1", "p.m2"}, propertyPaths(doc))
 }

@@ -99,17 +99,25 @@ func Load(filename string, includeHidden bool) (*Document, error) {
 		return nil, err
 	}
 
-	// Comments at the end of the file are attached to the document node by
-	// the YAML decoder, which loses the mapping they were indented under. A
-	// trailing top-level key makes the decoder attach them to the key they
-	// follow instead. Add one, decode, then remove it again. If that fails,
-	// decode the original bytes so errors and documents the sentinel cannot
-	// reach are reported as they were.
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, err
+	}
+
+	// When comments at the end of the file are separated from the content
+	// before them by a blank line, the YAML decoder attaches them to the
+	// document node, which loses the mapping they were indented under. A
+	// trailing top-level key makes the decoder attach them to the deepest key
+	// they follow instead, so decode again with one appended. This does not
+	// help when that key already has a comment directly after its value: the
+	// decoder then attaches later comment blocks to the top-level key, and they
+	// are still documented as top-level. Files with no content go through the
+	// same path, so that their commented-out properties are documented. Other
+	// files keep the plain decode.
 	// See https://github.com/cert-manager/helm-tool/issues/25
-	root, ok := decodeWithSentinel(data)
-	if !ok {
-		if err := yaml.Unmarshal(data, &root); err != nil {
-			return nil, err
+	if root.FootComment != "" || len(root.Content) == 0 {
+		if padded, ok := decodeWithSentinel(data); ok {
+			root = padded
 		}
 	}
 
@@ -182,10 +190,13 @@ const sentinelKey = "__helm_tool_end_of_file__"
 
 // decodeWithSentinel decodes data with a sentinel key appended to the end,
 // then removes the key again. It reports false when the sentinel cannot be
-// used: UTF-16 files (which the decoder detects by their byte order mark)
-// would be corrupted by the appended UTF-8 bytes; a parse error would report
-// the wrong line number; and after a document end marker (... or ---) the
-// sentinel lands in a second document that is never decoded.
+// used, and the caller keeps the plain decode: UTF-16 files (which the
+// decoder detects by their byte order mark) would be corrupted by the
+// appended UTF-8 bytes; and when the root mapping is indented, or the file
+// ends with a document end marker (... or ---), the sentinel falls outside the
+// decoded document, so removeSentinel does not find it. The UTF-16 check is
+// defensive: the corrupted bytes would also fail to parse or hide the
+// sentinel, so the result would be the same without it.
 //
 // The newline is only added when the file lacks one, so a trailing keep-chomp
 // block scalar (|+) does not gain an extra line.
@@ -203,7 +214,46 @@ func decodeWithSentinel(data []byte) (yaml.Node, bool) {
 	if err := yaml.Unmarshal(padded, &root); err != nil || !removeSentinel(&root) {
 		return yaml.Node{}, false
 	}
+	if len(root.Content) > 0 {
+		hoistTrailingSequenceComment(root.Content[0])
+	}
 	return root, true
+}
+
+// hoistTrailingSequenceComment handles comments at the end of the file that
+// follow a block sequence. With the sentinel in place, the decoder attaches
+// them to the last item of the sequence, where walk does not read them as
+// comments on that item. Move them to the key that owns the sequence, which
+// is where they end up when the last value is a scalar.
+func hoistTrailingSequenceComment(node *yaml.Node) {
+	var key *yaml.Node
+	for {
+		switch node.Kind {
+		case yaml.MappingNode:
+			n := len(node.Content)
+			if n < 2 {
+				return
+			}
+			key, node = node.Content[n-2], node.Content[n-1]
+		case yaml.SequenceNode:
+			if len(node.Content) == 0 {
+				return
+			}
+			node = node.Content[len(node.Content)-1]
+			if key != nil && node.FootComment != "" {
+				// The item's comment comes before any already on the key.
+				if key.FootComment != "" {
+					key.FootComment = node.FootComment + "\n\n" + key.FootComment
+				} else {
+					key.FootComment = node.FootComment
+				}
+				node.FootComment = ""
+				return
+			}
+		default:
+			return
+		}
+	}
 }
 
 // removeSentinel drops the sentinel key appended by decodeWithSentinel from
