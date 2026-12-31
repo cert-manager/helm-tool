@@ -17,6 +17,8 @@ limitations under the License.
 package parser
 
 import (
+	"bytes"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -93,19 +95,19 @@ type Node struct {
 }
 
 func Load(filename string, includeHidden bool) (*Document, error) {
-	file, err := os.Open(filename)
+	data, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, err
 	}
 
-	var root yaml.Node
-	if err := yaml.NewDecoder(file).Decode(&root); err != nil {
+	root, err := decode(data)
+	if err != nil {
 		return nil, err
 	}
 
 	document := Document{Sections: make([]Section, 1)}
 	node := Node{
-		RawNode:      &root,
+		RawNode:      root,
 		HeadComments: parseComments(root.HeadComment),
 		FootComment:  parseComments(root.FootComment),
 	}
@@ -166,6 +168,104 @@ func Load(filename string, includeHidden bool) (*Document, error) {
 	})
 
 	return &document, err
+}
+
+// decode decodes the first YAML document in data. A file with no content
+// decodes to a document node with no children.
+//
+// The YAML decoder ignores indentation when it attaches the comments at the
+// end of a file to nodes, so those comments are left out of the decoded bytes
+// and attached by attachTrailingComments instead.
+// See https://github.com/cert-manager/helm-tool/issues/25
+func decode(data []byte) (*yaml.Node, error) {
+	root := &yaml.Node{Kind: yaml.DocumentNode}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(root); err != nil && err != io.EOF {
+		return nil, err
+	}
+
+	// With more than one document, the comments at the end of the file do not
+	// belong to the first one.
+	if err := decoder.Decode(&yaml.Node{}); err != io.EOF {
+		return root, nil
+	}
+
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	start := len(lines)
+	for start > 0 && (isBlank(lines[start-1]) || isComment(lines[start-1])) {
+		start--
+	}
+
+	// Lines at the end of a multi-line string can look like comments. Leaving
+	// those out changes the string or fails to decode, so skip past them.
+	for ; start < len(lines); start++ {
+		if !isComment(lines[start]) {
+			continue
+		}
+		trimmed := &yaml.Node{Kind: yaml.DocumentNode}
+		err := yaml.Unmarshal(bytes.Join(lines[:start], nil), trimmed)
+		if err == nil && lastNode(trimmed).Value == lastNode(root).Value {
+			attachTrailingComments(trimmed, lines[start:])
+			return trimmed, nil
+		}
+	}
+
+	return root, nil
+}
+
+// attachTrailingComments attaches each comment line to the last key of the
+// deepest mapping whose keys start at or to the left of the comment. Comments
+// to the left of every mapping are attached to the document. A blank line or a
+// decrease in indentation starts a new comment block.
+func attachTrailingComments(root *yaml.Node, lines [][]byte) {
+	owners := []*yaml.Node{root}
+	for node := root; len(node.Content) > 0 && node.Style&yaml.FlowStyle == 0; {
+		if node.Kind == yaml.MappingNode {
+			owners = append(owners, node.Content[len(node.Content)-2])
+		}
+		node = node.Content[len(node.Content)-1]
+	}
+
+	previousColumn := 0
+	for _, line := range lines {
+		if isBlank(line) {
+			previousColumn = 0
+			continue
+		}
+
+		column := bytes.IndexByte(line, '#') + 1
+		owner := root
+		for _, key := range owners[1:] {
+			if key.Column <= column {
+				owner = key
+			}
+		}
+
+		if owner.FootComment != "" {
+			owner.FootComment += "\n"
+			if previousColumn == 0 || column < previousColumn {
+				owner.FootComment += "\n"
+			}
+		}
+		owner.FootComment += string(bytes.TrimSpace(line))
+		previousColumn = column
+	}
+}
+
+func isBlank(line []byte) bool {
+	return len(bytes.TrimSpace(line)) == 0
+}
+
+func isComment(line []byte) bool {
+	return bytes.HasPrefix(bytes.TrimSpace(line), []byte("#"))
+}
+
+// lastNode returns the node that ends last in the file.
+func lastNode(node *yaml.Node) *yaml.Node {
+	for len(node.Content) > 0 {
+		node = node.Content[len(node.Content)-1]
+	}
+	return node
 }
 
 func parseCommentsOntoDocument(path paths.Path, document *Document, comments []Comment) {
